@@ -102,6 +102,12 @@ const STORAGE_KEY = 'currentEntitySlug';
 /**
  * Props for CurrentEntityProvider.
  */
+export interface WorkspaceSelectionStorage {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, slug: string): Promise<void>;
+  removeItem(key: string): Promise<void>;
+}
+
 export interface CurrentEntityProviderProps {
   /** Entity API client */
   client: EntityClient;
@@ -111,6 +117,8 @@ export interface CurrentEntityProviderProps {
   user: AuthUser | null;
   /** Optional default entity slug (overrides personal entity auto-selection) */
   defaultEntitySlug?: string;
+  /** Native hosts can provide device storage; web defaults to localStorage. */
+  selectionStorage?: WorkspaceSelectionStorage;
   /** Optional callback when current entity changes */
   onEntityChange?: (entity: EntityWithRole | null) => void;
 }
@@ -188,15 +196,19 @@ export function CurrentEntityProvider({
   children,
   user,
   defaultEntitySlug,
+  selectionStorage,
   onEntityChange,
 }: CurrentEntityProviderProps) {
   const uid = user?.uid ?? null;
   const queryClient = useQueryClient();
   const [selectedSlug, setSelectedSlug] = useState<string | null>(
-    () => readStoredSlug(uid) || defaultEntitySlug || null
+    () =>
+      (!selectionStorage && readStoredSlug(uid)) || defaultEntitySlug || null
   );
 
   const [isInitialized, setIsInitialized] = useState(false);
+  const [restoredFor, setRestoredFor] = useState<string | null>(null);
+  const restoring = Boolean(selectionStorage && uid && restoredFor !== uid);
   const previousUserUid = useRef<string | null>(uid);
 
   // Only fetch entities when user is authenticated. Named explicitly: this
@@ -225,11 +237,36 @@ export function CurrentEntityProvider({
       queryClient.removeQueries({ queryKey: entityKeys.all(previousUid) });
       queryClient.removeQueries({ queryKey: invitationKeys.all(previousUid) });
     }
-    if (!uid) removeStoredSlug(previousUid);
+    if (!uid) {
+      if (selectionStorage && previousUid) {
+        void selectionStorage
+          .removeItem(storageKey(previousUid))
+          .catch(() => undefined);
+      } else removeStoredSlug(previousUid);
+    }
 
-    setSelectedSlug(readStoredSlug(uid) || defaultEntitySlug || null);
+    setSelectedSlug(
+      (!selectionStorage && readStoredSlug(uid)) || defaultEntitySlug || null
+    );
+    setRestoredFor(null);
     setIsInitialized(false);
-  }, [uid, queryClient, defaultEntitySlug]);
+  }, [uid, queryClient, defaultEntitySlug, selectionStorage]);
+
+  useEffect(() => {
+    if (!selectionStorage || !uid) return;
+    let active = true;
+    void selectionStorage
+      .getItem(storageKey(uid))
+      .catch(() => null)
+      .then(slug => {
+        if (!active) return;
+        setSelectedSlug(slug || defaultEntitySlug || null);
+        setRestoredFor(uid);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectionStorage, uid, defaultEntitySlug]);
 
   // Determine current entity based on selection priority:
   // 1. Selected slug (if still valid in entities list)
@@ -237,7 +274,7 @@ export function CurrentEntityProvider({
   // 3. Personal entity
   // 4. First entity
   const currentEntity = (() => {
-    if (!isAuthenticated || entities.length === 0) {
+    if (!isAuthenticated || restoring || entities.length === 0) {
       return null;
     }
 
@@ -257,19 +294,37 @@ export function CurrentEntityProvider({
 
   // Persist selection and mark as initialized
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!uid || restoring) return;
 
-    if (currentEntity) writeStoredSlug(uid, currentEntity.entitySlug);
+    if (currentEntity) {
+      if (selectionStorage) {
+        void selectionStorage
+          .setItem(storageKey(uid), currentEntity.entitySlug)
+          .catch(() => undefined);
+      } else writeStoredSlug(uid, currentEntity.entitySlug);
+    }
 
     // Mark as initialized once we have entities (even if empty) and not loading
     if (!isEntitiesLoading && isAuthenticated) {
       setIsInitialized(true);
     }
-  }, [currentEntity, isEntitiesLoading, isAuthenticated, uid]);
+  }, [
+    currentEntity,
+    isEntitiesLoading,
+    isAuthenticated,
+    uid,
+    restoring,
+    selectionStorage,
+  ]);
 
   // Auto-select personal entity when entities are first loaded
   useEffect(() => {
-    if (!isAuthenticated || isEntitiesLoading || entities.length === 0) {
+    if (
+      !isAuthenticated ||
+      restoring ||
+      isEntitiesLoading ||
+      entities.length === 0
+    ) {
       return;
     }
 
@@ -282,7 +337,7 @@ export function CurrentEntityProvider({
         setSelectedSlug(entities[0].entitySlug);
       }
     }
-  }, [entities, isEntitiesLoading, selectedSlug, isAuthenticated]);
+  }, [entities, isEntitiesLoading, selectedSlug, isAuthenticated, restoring]);
 
   // Notify when current entity changes
   useEffect(() => {
@@ -310,11 +365,13 @@ export function CurrentEntityProvider({
   const clear = useCallback(() => {
     setSelectedSlug(null);
     setIsInitialized(false);
-    removeStoredSlug(uid);
-  }, [uid]);
+    if (selectionStorage && uid) {
+      void selectionStorage.removeItem(storageKey(uid)).catch(() => undefined);
+    } else removeStoredSlug(uid);
+  }, [uid, selectionStorage]);
 
   // Compute loading state
-  const isLoading = isAuthenticated && isEntitiesLoading;
+  const isLoading = isAuthenticated && (isEntitiesLoading || restoring);
 
   const value: CurrentEntityContextValue = {
     currentEntity,

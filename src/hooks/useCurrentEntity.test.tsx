@@ -126,3 +126,54 @@ describe('CurrentEntityProvider across accounts', () => {
     expect(localStorage.getItem('currentEntitySlug')).toBeNull();
   });
 });
+
+test('restores the workspace from native storage before publishing a selection', async () => {
+  const owner = personal('alice');
+  const team = {
+    ...owner,
+    id: 'team-id',
+    entitySlug: 'team',
+    entityType: EntityType.ORGANIZATION,
+  };
+  const client = {
+    listEntities: async () => ({ success: true, data: [owner, team] }),
+  } as unknown as EntityClient;
+  let restore!: (slug: string) => void;
+  const selectionStorage = {
+    getItem: vi.fn(
+      () =>
+        new Promise<string>(resolve => {
+          restore = resolve;
+        })
+    ),
+    setItem: vi.fn(async () => undefined),
+    removeItem: vi.fn(async () => undefined),
+  };
+  const changes = vi.fn();
+  const queries = new QueryClient();
+  render(
+    <QueryClientProvider client={queries}>
+      <CurrentEntityProvider
+        client={client}
+        user={{ uid: 'alice' }}
+        selectionStorage={selectionStorage}
+        onEntityChange={changes}
+      >
+        <Probe />
+      </CurrentEntityProvider>
+    </QueryClientProvider>
+  );
+  expect(screen.getByText('current:null')).toBeTruthy();
+  expect(selectionStorage.getItem).toHaveBeenCalledWith(
+    'currentEntitySlug:alice'
+  );
+  await act(async () => restore('team'));
+  await waitFor(() => expect(screen.getByText('current:team-id')).toBeTruthy());
+  expect(selectionStorage.setItem).toHaveBeenCalledWith(
+    'currentEntitySlug:alice',
+    'team'
+  );
+  expect(
+    changes.mock.calls.every(([entity]) => !entity || entity.id === 'team-id')
+  ).toBe(true);
+});
